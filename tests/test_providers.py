@@ -1,5 +1,6 @@
 """Comprehensive unit tests for providers.py module."""
 
+import logging
 import asyncio
 import json
 import pytest
@@ -691,11 +692,134 @@ class TestPostConnectRetry:
             return_value='{"error": {"type": "overloaded_error", "message": "boom"}}'
         )
         provider.session = Mock()
-        provider.session.post = AsyncMock(side_effect=[self._connect_error(), error])
+        provider.session.post = AsyncMock(
+            side_effect=[self._connect_error(), error, error]
+        )
 
+        # Goes through Anthropic._make_request so the provider-specific error
+        # format is still selected; the 529 is retried once.
         with pytest.raises(ServiceValidationError, match="^overloaded_error: boom$"):
             await provider._make_request({"messages": []})
+        assert provider.session.post.await_count == 3
+
+
+class TestPostErrorResponseRetry:
+    """Test that _post retries transient error responses once and names the status."""
+
+    URL = "https://example.openai.azure.com/openai/deployments/x/chat/completions"
+
+    @staticmethod
+    def _response(status, body=""):
+        response = Mock()
+        response.status = status
+        response.text = AsyncMock(return_value=body)
+        response.json = AsyncMock(return_value={"ok": True})
+        return response
+
+    @pytest.fixture
+    def provider(self, mock_hass):
+        with patch("custom_components.llmvision.providers.async_get_clientsession"):
+            provider = AzureOpenAI(mock_hass, "key", "gpt-4o")
+        provider.session = Mock()
+        provider.session.post = AsyncMock()
+        return provider
+
+    @pytest.fixture(autouse=True)
+    def no_sleep(self):
+        with patch(
+            "custom_components.llmvision.providers.asyncio.sleep", new=AsyncMock()
+        ) as sleep:
+            yield sleep
+
+    async def test_retries_408_with_html_body_then_succeeds(
+        self, provider, no_sleep, caplog
+    ):
+        timeout = self._response(408, "<html><title>408 Request Time-out</title></html>")
+        provider.session.post.side_effect = [timeout, self._response(200)]
+
+        with caplog.at_level(logging.INFO, logger="custom_components.llmvision"):
+            assert await provider._post(self.URL, {}, {}) == {"ok": True}
         assert provider.session.post.await_count == 2
+        timeout.release.assert_called_once()
+        no_sleep.assert_awaited_once_with(2.0)
+        assert "returned HTTP 408 (attempt 1/2), retrying in 2 s" in caplog.text
+        assert "HTTP 408: 408 Request Time-out" in caplog.text
+
+    async def test_retries_unresolved_400(self, provider):
+        provider.session.post.side_effect = [
+            self._response(400, "<html>Bad gateway request</html>"),
+            self._response(200),
+        ]
+
+        assert await provider._post(self.URL, {}, {}) == {"ok": True}
+        assert provider.session.post.await_count == 2
+
+    @pytest.mark.parametrize("resolved", [{"message": "nested"}, "", "  "])
+    async def test_non_string_or_empty_message_is_described(self, provider, resolved):
+        provider.session.post.side_effect = [self._response(404, "not found")]
+
+        with patch.object(provider, "_resolve_error", AsyncMock(return_value=resolved)):
+            with pytest.raises(ServiceValidationError, match="^HTTP 404: not found$"):
+                await provider._post(self.URL, {}, {})
+
+    async def test_gives_up_after_second_empty_5xx(self, provider):
+        provider.session.post.side_effect = [self._response(502), self._response(502)]
+
+        with pytest.raises(
+            ServiceValidationError, match="^HTTP 502 with empty response body$"
+        ):
+            await provider._post(self.URL, {}, {})
+        assert provider.session.post.await_count == 2
+
+    async def test_retried_5xx_keeps_provider_message(self, provider):
+        body = '{"error": {"message": "The server had an error"}}'
+        provider.session.post.side_effect = [
+            self._response(500, body),
+            self._response(500, body),
+        ]
+
+        with pytest.raises(ServiceValidationError, match="^The server had an error$"):
+            await provider._post(self.URL, {}, {})
+        assert provider.session.post.await_count == 2
+
+    @pytest.mark.parametrize(
+        ("status", "body", "message"),
+        [
+            (400, '{"error": {"message": "bad request"}}', "^bad request$"),
+            (429, '{"error": {"message": "rate limited"}}', "^rate limited$"),
+            (401, "", "^HTTP 401 with empty response body$"),
+            (403, "", "^HTTP 403 with empty response body$"),
+            (404, "<html>Not Found</html>", "^HTTP 404: Not Found$"),
+        ],
+    )
+    async def test_does_not_retry_permanent_errors(
+        self, provider, no_sleep, status, body, message
+    ):
+        provider.session.post.side_effect = [self._response(status, body)]
+
+        with pytest.raises(ServiceValidationError, match=message):
+            await provider._post(self.URL, {}, {})
+        assert provider.session.post.await_count == 1
+        no_sleep.assert_not_awaited()
+
+    async def test_error_snippet_is_cleaned_redacted_and_truncated(self):
+        body = (
+            "<html><body><h1>Gateway&nbsp;Timeout</h1>\x00\n"
+            "<p>api-key: abc123 Authorization: Basic dXNlcjpwYXNz "
+            '{"api_key": "sk-secret"} Missing key: model</p>'
+            + "x" * 300
+            + "</body></html>"
+        )
+        message = await Provider._describe_error_response(self._response(504, body))
+
+        assert message.startswith(
+            "HTTP 504: Gateway Timeout api-key: <redacted> "
+            'Authorization: <redacted> {"api_key": <redacted>} Missing key: model x'
+        )
+        for secret in ("abc123", "dXNlcjpwYXNz", "sk-secret"):
+            assert secret not in message
+        assert message.endswith("…")
+        assert len(message) == len("HTTP 504: ") + 200
 
 
 class TestOpenAI:

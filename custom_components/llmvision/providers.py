@@ -11,6 +11,7 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.core import HomeAssistant
 from functools import partial
 from typing import Any, cast
+import html
 import logging
 import inspect
 import re
@@ -77,6 +78,30 @@ _LOGGER = logging.getLogger(__name__)
 # Pauses before retrying a request whose connection could not be established.
 # Each attempt gets the full request timeout.
 _CONNECT_RETRY_DELAYS = (0.5, 1.0)
+
+# Pause before repeating a request once after a transient error response
+# (HTTP 408, 5xx, or an error body without a message).
+_ERROR_RESPONSE_RETRY_DELAY = 2.0
+# Messages _resolve_error returns when the error body has no message.
+_UNRESOLVED_ERROR_MESSAGES = frozenset({"Unknown error", "Unknown error: Unknown error"})
+# Statuses that a repeated request cannot fix, even when the body has no message.
+_NO_RETRY_STATUSES = frozenset({401, 403, 404})
+_ERROR_SNIPPET_LENGTH = 200
+_SECRET_NAMES = (
+    r"api[-_]?key|x-api-key|x-goog-api-key|authorization|access[-_]?token"
+    r"|refresh[-_]?token|id[-_]?token|client[-_]?secret|password|secret"
+)
+_SECRET_IN_TEXT = (
+    (
+        re.compile(
+            rf"""(?i)(["']?\b(?:{_SECRET_NAMES})\b["']?\s*[:=]\s*)"""
+            r"""(?:(?:bearer|basic)\s+)?["']?[^\s,;&"'<>]+["']?"""
+        ),
+        r"\1<redacted>",
+    ),
+    (re.compile(r"(?i)([?&](?:key|sig|token|code|api[-_]?key)=)[^&\s\"'<>]+"), r"\1<redacted>"),
+    (re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}"), r"\1 <redacted>"),
+)
 
 
 class Request:
@@ -548,39 +573,90 @@ class Provider(ABC):
         _LOGGER.debug(f"Request data: {Request.sanitize_data(data)}")
         # Sanitize url
         san_url = re.sub(r"\?key=[^&]*", "", url)
-        attempts = len(_CONNECT_RETRY_DELAYS) + 1
-        for attempt in range(1, attempts + 1):
-            try:
-                _LOGGER.debug(f"Posting to {san_url}")
-                response = await self.session.post(
-                    url,
-                    headers=headers,
-                    json=data,
-                    timeout=ClientTimeout(total=self.request_timeout),
-                )
-                break
-            except ClientConnectorError as e:
-                # The connection failed before the request was sent, so retrying
-                # cannot duplicate it. Certificate errors will not fix themselves.
-                if isinstance(e, ClientConnectorCertificateError) or attempt == attempts:
-                    raise ServiceValidationError(f"Request failed: {e}") from e
-                _LOGGER.info(
-                    f"Connecting to {san_url} failed (attempt {attempt}/{attempts}), "
-                    f"retrying: {e}"
-                )
-                await asyncio.sleep(_CONNECT_RETRY_DELAYS[attempt - 1])
-            except Exception as e:
-                raise ServiceValidationError(f"Request failed: {e}")
+        provider = None
+        response_attempts = 2
+        for response_attempt in range(1, response_attempts + 1):
+            attempts = len(_CONNECT_RETRY_DELAYS) + 1
+            for attempt in range(1, attempts + 1):
+                try:
+                    _LOGGER.debug(f"Posting to {san_url}")
+                    response = await self.session.post(
+                        url,
+                        headers=headers,
+                        json=data,
+                        timeout=ClientTimeout(total=self.request_timeout),
+                    )
+                    break
+                except ClientConnectorError as e:
+                    # The connection failed before the request was sent, so retrying
+                    # cannot duplicate it. Certificate errors will not fix themselves.
+                    if (
+                        isinstance(e, ClientConnectorCertificateError)
+                        or attempt == attempts
+                    ):
+                        raise ServiceValidationError(f"Request failed: {e}") from e
+                    _LOGGER.info(
+                        f"Connecting to {san_url} failed (attempt {attempt}/{attempts}), "
+                        f"retrying: {e}"
+                    )
+                    await asyncio.sleep(_CONNECT_RETRY_DELAYS[attempt - 1])
+                except Exception as e:
+                    raise ServiceValidationError(f"Request failed: {e}")
 
-        if response.status != 200:
-            frame = inspect.stack()[1]
-            provider = frame.frame.f_locals["self"].__class__.__name__.lower()
+            if response.status == 200:
+                response_data = await response.json()
+                _LOGGER.debug(f"Response data: {response_data}")
+                return response_data
+
+            if provider is None:
+                # Must run in _post itself: stack()[1] is the provider method
+                # that called it, which selects the error format to parse.
+                frame = inspect.stack()[1]
+                provider = frame.frame.f_locals["self"].__class__.__name__.lower()
             parsed_response = await self._resolve_error(response, provider)
-            raise ServiceValidationError(parsed_response)
-        else:
-            response_data = await response.json()
-            _LOGGER.debug(f"Response data: {response_data}")
-            return response_data
+            unresolved = (
+                not isinstance(parsed_response, str)
+                or not parsed_response.strip()
+                or parsed_response in _UNRESOLVED_ERROR_MESSAGES
+            )
+            if unresolved:
+                parsed_response = await self._describe_error_response(response)
+
+            transient = (
+                response.status == 408
+                or response.status >= 500
+                or (unresolved and response.status not in _NO_RETRY_STATUSES)
+            )
+            if not transient or response_attempt == response_attempts:
+                raise ServiceValidationError(parsed_response)
+            _LOGGER.info(
+                f"{san_url} returned HTTP {response.status} "
+                f"(attempt {response_attempt}/{response_attempts}), retrying in "
+                f"{_ERROR_RESPONSE_RETRY_DELAY:g} s: {parsed_response}"
+            )
+            try:
+                response.release()
+            except Exception:
+                pass
+            await asyncio.sleep(_ERROR_RESPONSE_RETRY_DELAY)
+
+    @staticmethod
+    async def _describe_error_response(response) -> str:
+        """Describe an error response whose body has no error message."""
+        try:
+            text = await response.text(errors="replace")
+        except Exception:
+            text = ""
+        text = html.unescape(re.sub(r"<[^>]*>", " ", str(text or "")))
+        text = re.sub(r"[\x00-\x1f\x7f]", " ", text)
+        for pattern, replacement in _SECRET_IN_TEXT:
+            text = pattern.sub(replacement, text)
+        text = " ".join(text.split())
+        if not text:
+            return f"HTTP {response.status} with empty response body"
+        if len(text) > _ERROR_SNIPPET_LENGTH:
+            text = text[: _ERROR_SNIPPET_LENGTH - 1].rstrip() + "…"
+        return f"HTTP {response.status}: {text}"
 
     async def _resolve_error(self, response, provider: str) -> str:
         """Translate response status to error message for both HTTP and SDK responses"""

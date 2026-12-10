@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.7.2.29 - 2026-12-10
+
+### Fixed
+
+- Provider error responses without an error message (for example an empty or HTML
+  body from a gateway) are reported as `HTTP <status>: <start of the body>` or
+  `HTTP <status> with empty response body` instead of `Unknown error`. The excerpt is
+  stripped of HTML, limited to 200 characters, and API keys or authorization values
+  in it are redacted.
+- Requests are repeated once, after 2 s, when the provider answers with HTTP 408, a
+  5xx status, or an error without a message (except 401, 403 and 404). The retry is
+  logged at INFO level with the status. Other error responses, such as 400 or 429,
+  are not retried. Each attempt gets the full request timeout, so a failing call can
+  now take about twice as long before it fails (four times with a fallback provider
+  configured). A retried 5xx may be billed twice if the provider processed it.
+  AWS Bedrock is unchanged.
+
 ## 1.7.2.28 - 2026-11-22
 
 ### Fixed
